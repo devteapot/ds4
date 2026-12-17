@@ -527,50 +527,59 @@ struct ds4_metal_args_m5_dsa_select {
     uint32_t top_k;
 };
 
-/* One threadgroup per token t: score all causal keys 0..pos0+t, then pick top_k. */
-kernel void kernel_m5_dsa_select(
+/* Keep each dot product serial, but distribute the keys across the GPU. */
+kernel void kernel_m5_dsa_scores(
         constant ds4_metal_args_m5_dsa_select & args,
         device const float *qi,    /* [T][ih * id] */
         device const float *wi,    /* [T][ih] */
         device const float *idx_k, /* [cap][id] */
         device float       *scores,/* [T][pos0 + T] scratch */
         device int32_t     *sel,   /* [T][top_k] */
-        uint tgpig [[threadgroup_position_in_grid]],
-        uint tid   [[thread_index_in_threadgroup]],
-        uint tg_sz [[threads_per_threadgroup]]) {
-    const uint t = tgpig;
-    if (t >= args.n_tokens) return;
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint j = gid.x, t = gid.y;
+    const uint stride = args.pos0 + args.n_tokens;
+    if (j >= stride) return;
     const uint n_keys = args.pos0 + t + 1u;
-    const uint ih = args.idx_heads;
-    const uint id = args.idx_head_dim;
-    const uint K = args.top_k;
-    const uint stride_sc = args.pos0 + args.n_tokens;
-    device int32_t *selt = sel + (uint64_t)t * K;
-
-    if (n_keys <= K) {
-        for (uint j = tid; j < n_keys; j += tg_sz) selt[j] = (int32_t)j;
+    if (n_keys <= args.top_k) {
+        if (j < n_keys) sel[(uint64_t)t * args.top_k + j] = (int32_t)j;
         return;
     }
 
+    device float *sct = scores + (uint64_t)t * stride;
+    if (j >= n_keys) {
+        /* Radix selection reads the full row, including future keys. */
+        sct[j] = -INFINITY;
+        return;
+    }
+    const uint ih = args.idx_heads;
+    const uint id = args.idx_head_dim;
     const float w_scale = rsqrt((float)(ih * id));
     device const float *qit = qi + (uint64_t)t * ih * id;
     device const float *wit = wi + (uint64_t)t * ih;
-    device float *sct = scores + (uint64_t)t * stride_sc;
-
-    for (uint j = tid; j < n_keys; j += tg_sz) {
-        device const float *kj = idx_k + (uint64_t)j * id;
-        float sc = 0.0f;
-        for (uint h = 0; h < ih; h++) {
-            device const float *qih = qit + (uint64_t)h * id;
-            float dot = 0.0f;
-            for (uint d = 0; d < id; d++) dot += qih[d] * kj[d];
-            if (dot > 0.0f) sc += (wit[h] * w_scale) * dot;
-        }
-        sct[j] = sc;
+    device const float *kj = idx_k + (uint64_t)j * id;
+    float sc = 0.0f;
+    for (uint h = 0; h < ih; h++) {
+        device const float *qih = qit + (uint64_t)h * id;
+        float dot = 0.0f;
+        for (uint d = 0; d < id; d++) dot += qih[d] * kj[d];
+        if (dot > 0.0f) sc += (wit[h] * w_scale) * dot;
     }
-    threadgroup_barrier(mem_flags::mem_device);
+    /* Radix keys must give both signs of zero the same rank. */
+    sct[j] = as_type<uint>(sc) == 0x80000000u ? 0.0f : sc;
+}
 
-    /* Iterative parallel argmax extraction for K elements (exact tie-break on smaller j). */
+/* Ordered fallback for shapes or devices outside the radix selector's limits. */
+kernel void kernel_m5_dsa_select(
+        constant ds4_metal_args_m5_dsa_select & args,
+        device float *scores,
+        device int32_t *sel,
+        uint t [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint tg_sz [[threads_per_threadgroup]]) {
+    const uint n_keys = args.pos0 + t + 1u;
+    const uint K = args.top_k;
+    device float *sct = scores + (uint64_t)t * (args.pos0 + args.n_tokens);
+    device int32_t *selt = sel + (uint64_t)t * K;
     threadgroup float best_v[256];
     threadgroup uint  best_j[256];
     for (uint k = 0; k < K; k++) {
@@ -596,7 +605,8 @@ kernel void kernel_m5_dsa_select(
         }
         if (tid == 0) {
             selt[k] = (int32_t)best_j[0];
-            sct[best_j[0]] = -3.402823466e+38f;
+            /* A real score can equal -FLT_MAX. */
+            sct[best_j[0]] = -INFINITY;
         }
         threadgroup_barrier(mem_flags::mem_device);
     }
