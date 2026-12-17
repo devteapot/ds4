@@ -337,9 +337,9 @@ struct ds4_metal_args_m5_gdp_scan {
     uint32_t save_t0;
 };
 
-/* One threadgroup per V head h; threads_per_threadgroup = v_head_dim (32 or 64).
- * Thread j owns column j of S[h, 0..qk_d-1, j] in registers across all T tokens! */
-kernel void kernel_m5_gdp_scan(
+/* A fixed column length lets Metal keep the recurrence state in registers. */
+template <uint D>
+inline void m5_gdp_scan(
         constant ds4_metal_args_m5_gdp_scan & args,
         device const float *q,         /* [T][qk_h * qk_d] */
         device const float *k,         /* [T][qk_h * nh * qk_d] */
@@ -351,11 +351,9 @@ kernel void kernel_m5_gdp_scan(
         device float       *S_buf,     /* [v_h][qk_d][v_d] (updated in-place) */
         device float       *o_out,     /* [T][v_h * v_d] */
         device float       *S_snap_t0, /* [v_h][qk_d][v_d] (written after t==0 when save_t0!=0) */
-        uint tgpig [[threadgroup_position_in_grid]],
-        uint tid   [[thread_index_in_threadgroup]]) {
-    const uint h = tgpig;
-    const uint j = tid;
-    const uint qk_d = args.qk_head_dim;
+        threadgroup float *q_norm, threadgroup float *k_norm, threadgroup float *red,
+        uint h, uint j) {
+    const uint qk_d = D ? D : args.qk_head_dim;
     const uint v_d = args.v_head_dim;
     if (h >= args.v_heads || j >= v_d) return;
 
@@ -373,11 +371,6 @@ kernel void kernel_m5_gdp_scan(
     device float *Sh = S_buf + (uint64_t)h * qk_d * v_d;
     float s_col[128];
     for (uint i = 0; i < qk_d; i++) s_col[i] = Sh[i * v_d + j];
-
-    /* Shared q/k normalized vectors for current step (qk_d <= 128). */
-    threadgroup float q_norm[128];
-    threadgroup float k_norm[128];
-    threadgroup float red[64];
 
     for (uint t = 0; t < args.n_tokens; t++) {
         float ld = -a_exp * m5_softplus(dec_raw[(uint64_t)t * args.v_heads + h] + dt_b);
@@ -444,6 +437,22 @@ kernel void kernel_m5_gdp_scan(
     }
 
     for (uint i = 0; i < qk_d; i++) Sh[i * v_d + j] = s_col[i];
+}
+
+kernel void kernel_m5_gdp_scan(
+        constant ds4_metal_args_m5_gdp_scan & args,
+        device const float *q, device const float *k, device const float *v,
+        device const float *dec_raw, device const float *beta_raw,
+        device const float *a_log, device const float *dt_bias,
+        device float *state, device float *out, device float *snap,
+        uint h [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]]) {
+    threadgroup float q_norm[128], k_norm[128], red[64];
+    if (args.qk_head_dim == 128)
+        m5_gdp_scan<128>(args, q, k, v, dec_raw, beta_raw, a_log, dt_bias, state, out, snap,
+                         q_norm, k_norm, red, h, j);
+    else
+        m5_gdp_scan<0>(args, q, k, v, dec_raw, beta_raw, a_log, dt_bias, state, out, snap,
+                       q_norm, k_norm, red, h, j);
 }
 
 /* --- 7. Gated DeltaProduct: Mamba2 Grouped Gated RMSNorm ---------------- */
@@ -621,8 +630,7 @@ struct ds4_metal_args_m5_attn {
     uint32_t dsa_top_k; /* 0 = dense causal, >0 = sparse sel */
 };
 
-/* One threadgroup per (head h, token t); tg_sz = 128 (or head_dim if <= 256).
- * Online softmax over causal (or DSA-selected) keys. */
+/* Each SIMD group scores one key. Consume scores in causal or DSA order. */
 kernel void kernel_m5_attn_nope_mqa(
         constant ds4_metal_args_m5_attn & args,
         device const float   *q,    /* [T][H * HD] */
@@ -630,10 +638,10 @@ kernel void kernel_m5_attn_nope_mqa(
         device const float   *kv_v, /* [cap][KV_H * HD] */
         device const int32_t *sel,  /* [T][dsa_top_k] (when dsa_top_k > 0) */
         device float         *out,  /* [T][H * HD] */
-        uint2 tgpig  [[threadgroup_position_in_grid]],
-        uint  tid    [[thread_index_in_threadgroup]],
-        uint2 tg_sz2 [[threads_per_threadgroup]]) {
-    const uint tg_sz = tg_sz2.x;
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
     const uint h = tgpig.x;
     const uint t = tgpig.y;
     if (h >= args.n_heads || t >= args.n_tokens) return;
@@ -650,50 +658,59 @@ kernel void kernel_m5_attn_nope_mqa(
     device const float *qh = q + (uint64_t)t * args.n_heads * HD + (uint64_t)h * HD;
     device const int32_t *selt = use_sel ? (sel + (uint64_t)t * args.dsa_top_k) : nullptr;
 
-    /* Load qh into threadgroup memory (HD <= 256) */
-    threadgroup float q_sh[256];
-    for (uint d = tid; d < HD; d += tg_sz) q_sh[d] = qh[d] * scale;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    /* Each thread accumulates up to 4 dims of output (HD <= 256, tg_sz >= 64) */
-    float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    constexpr uint groups = 8;
+    threadgroup float scores[groups];
+    float query[8];
+    #pragma unroll
+    for (uint i = 0; i < 8; i++) {
+        const uint d = lane + i * 32u;
+        query[i] = d < HD ? qh[d] * scale : 0.0f;
+    }
+    float acc = 0.0f;
     float m_run = -3.402823466e+38f;
     float l_run = 0.0f;
-
-    threadgroup float red[256];
-    for (uint s = 0; s < n_keys; s++) {
-        const uint j = use_sel ? (uint)selt[s] : s;
-        device const float *kj = kv_k + (uint64_t)j * KV_DIM + (uint64_t)kvh * HD;
-        device const float *vj = kv_v + (uint64_t)j * KV_DIM + (uint64_t)kvh * HD;
-
-        float dot = 0.0f;
-        for (uint d = tid; d < HD; d += tg_sz) dot += q_sh[d] * kj[d];
-        red[tid] = dot;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint st = tg_sz >> 1; st > 0; st >>= 1) {
-            if (tid < st) red[tid] += red[tid + st];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 0; s < n_keys; s += groups) {
+        const uint count = min(groups, n_keys - s);
+        if (sg < count) {
+            #pragma clang fp reassociate(off)
+            const uint j = use_sel ? (uint)selt[s + sg] : s + sg;
+            device const float *kj = kv_k + (uint64_t)j * KV_DIM + (uint64_t)kvh * HD;
+            float4 partial = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8; i++) {
+                const uint d = lane + i * 32u;
+                if (d < HD) partial[i & 3u] += query[i] * kj[d];
+            }
+            float score = (partial.x + partial.z) + (partial.y + partial.w);
+            #pragma unroll
+            for (ushort step = 16; step; step >>= 1) score += simd_shuffle_down(score, step);
+            if (lane == 0) scores[sg] = score;
         }
-        const float score = red[0];
-        const float m_new = max(m_run, score);
-        const float alpha = m_run > -1.0e30f ? exp(m_run - m_new) : 0.0f;
-        const float p = exp(score - m_new);
-        l_run = l_run * alpha + p;
-        m_run = m_new;
-
-        uint slot = 0;
-        for (uint d = tid; d < HD; d += tg_sz, slot++) {
-            o_acc[slot] = o_acc[slot] * alpha + p * vj[d];
+        float values[groups];
+        #pragma unroll
+        for (uint i = 0; i < groups; i++) {
+            if (i < count && tid < HD) {
+                const uint j = use_sel ? (uint)selt[s + i] : s + i;
+                values[i] = kv_v[(uint64_t)j * KV_DIM + (uint64_t)kvh * HD + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0; i < groups; i++) {
+            if (i >= count) break;
+            const float score = scores[i];
+            const float m_new = max(m_run, score);
+            const float alpha = m_run > -1.0e30f ? exp(m_run - m_new) : 0.0f;
+            const float p = exp(score - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+            if (tid < HD) acc = acc * alpha + p * values[i];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     device float *oh = out + (uint64_t)t * args.n_heads * HD + (uint64_t)h * HD;
-    const float inv_l = l_run > 0.0f ? (1.0f / l_run) : 0.0f;
-    uint slot = 0;
-    for (uint d = tid; d < HD; d += tg_sz, slot++) {
-        oh[d] = o_acc[slot] * inv_l;
-    }
+    if (tid < HD) oh[tid] = acc * (l_run > 0.0f ? 1.0f / l_run : 0.0f);
 }
 
 /* --- 9. Latent Shortcut MoE Router -------------------------------------- */
