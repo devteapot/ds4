@@ -949,6 +949,7 @@ static NSUInteger g_moe_q4_down_slots_bytes;
 static NSUInteger g_attn_out_group_ids_bytes;
 static int g_initialized;
 static bool g_metal_math_safe;
+static bool g_m5_ordered;
 static int g_quality_mode;
 static int g_mpp_invalid_env_reported;
 #define DS4_METAL_MAX_ROUTED_EXPERT_USED 8
@@ -7056,6 +7057,9 @@ int ds4_gpu_init(void) {
         const int drift_rope_exp2_log2   = ds4_gpu_env_bool("DS4_METAL_ROPE_EXP2_LOG2")     >  0; // default OFF
         const int drift_math_safe        = ds4_gpu_env_bool("DS4_METAL_MATH_SAFE")          >  0; // default OFF
         g_metal_math_safe = drift_math_safe;
+        const char *m5_ordered = getenv("DS4_M5_METAL_ORDERED");
+        g_m5_ordered = m5_ordered && strcmp(m5_ordered, "1") == 0;
+        if (g_m5_ordered) macros[@"DS4_M5_METAL_ORDERED"] = @"1";
 
         if (drift_math_safe) {
             // MTLCompileOptions.fastMathEnabled defaults to YES and Apple's
@@ -54898,11 +54902,15 @@ enum {
     M5_K_SQRELU,
     M5_K_CONV1D_SILU,
     M5_K_GDP_SCAN,
+    M5_K_GDP_SCAN_ORDERED,
     M5_K_GDP_GATED_RMS,
     M5_K_KV_STORE,
     M5_K_DSA_SCORE,
     M5_K_DSA_SELECT,
     M5_K_ATTN_NOPE_MQA,
+    M5_K_DSA_SCORE_ORDERED,
+    M5_K_DSA_SELECT_ORDERED,
+    M5_K_ATTN_NOPE_MQA_ORDERED,
     M5_K_MOE_ROUTER,
     M5_K_MOE_ROUTER_SERIAL,
     M5_K_MOE_UP_SQRELU,
@@ -54928,11 +54936,15 @@ static const char *const m5_kernel_names[M5_K_COUNT] = {
     "kernel_m5_sqrelu",
     "kernel_m5_conv1d_silu",
     "kernel_m5_gdp_scan",
+    "kernel_m5_gdp_scan_ordered",
     "kernel_m5_gdp_gated_rms",
     "kernel_m5_kv_store",
     "kernel_m5_dsa_score",
     "kernel_m5_dsa_select",
     "kernel_m5_attn_nope_mqa",
+    "kernel_m5_dsa_score_ordered",
+    "kernel_m5_dsa_select_ordered",
+    "kernel_m5_attn_nope_mqa_ordered",
     "kernel_m5_moe_router",
     "kernel_m5_moe_router_serial",
     "kernel_m5_moe_experts_up_sqrelu",
@@ -54984,7 +54996,7 @@ static NSUInteger m5_simd_threadgroup(int kernel, NSUInteger want) {
  * routed expert, where a threadgroup holds that many. Prefill fills the GPU
  * either way and is faster with the experts in one loop. */
 static bool m5_moe_down_split(uint32_t n_tokens, uint32_t top_k) {
-    if (n_tokens > M5_MOE_DOWN_SPLIT_MAX_TOKENS || top_k > 16u) return false;
+    if (g_m5_ordered || n_tokens > M5_MOE_DOWN_SPLIT_MAX_TOKENS || top_k > 16u) return false;
     id<MTLComputePipelineState> pso = m5_pipeline(M5_K_MOE_DOWN_MXFP4_SPLIT);
     return pso != nil && 32u * top_k <= pso.maxTotalThreadsPerThreadgroup;
 }
@@ -55089,7 +55101,8 @@ int ds4_gpu_m5_wr_read_rms_tensor(
         !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * n_embd * sizeof(float), "m5 wr_read out")) {
         return 0;
     }
-    const NSUInteger tg = m5_simd_threadgroup(M5_K_WR_READ_RMS, n_embd >= 2048u ? 1024u : 256u);
+    const NSUInteger tg = g_m5_ordered ? (n_embd >= 256u ? 256u : 128u) :
+        m5_simd_threadgroup(M5_K_WR_READ_RMS, n_embd >= 2048u ? 1024u : 256u);
     if (tg == 0) return 0;
     return m5_dispatch(M5_K_WR_READ_RMS, &args, sizeof(args), b, 4,
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(tg, 1, 1));
@@ -55213,6 +55226,12 @@ int ds4_gpu_m5_gdp_scan_tensor(
         !qwen4_bind_tensor(&b[9], S_snap_t0 ? S_snap_t0 : S_buf, (uint64_t)v_heads * qk_head_dim * v_head_dim * sizeof(float), "m5 gdp snap")) {
         return 0;
     }
+    /* The ordered reduction halves a power-of-two group of at most 64 columns. */
+    if (g_m5_ordered && qk_head_dim <= 128u && v_head_dim <= 64u &&
+        (v_head_dim & (v_head_dim - 1u)) == 0) {
+        return m5_dispatch(M5_K_GDP_SCAN_ORDERED, &args, sizeof(args), b, 10,
+                           MTLSizeMake(v_heads, 1, 1), MTLSizeMake(v_head_dim, 1, 1));
+    }
     /* One simdgroup per column of S; a lane holds four rows of it. */
     id<MTLComputePipelineState> pso = m5_pipeline(M5_K_GDP_SCAN);
     if (!pso) return 0;
@@ -55279,6 +55298,29 @@ int ds4_gpu_m5_dsa_select_tensor(
         !qwen4_bind_tensor(&b[4], sel, (uint64_t)n_tokens * top_k * sizeof(int32_t), "m5 dsa sel")) {
         return 0;
     }
+    if (g_m5_ordered) {
+        if (n_keys > UINT32_MAX) return 0;
+        const uint32_t width = (uint32_t)n_keys;
+        if (!m5_dispatch(M5_K_DSA_SCORE_ORDERED, &args, sizeof(args), b, 5,
+                         MTLSizeMake(((NSUInteger)width + 63u) / 64u, n_tokens, 1), MTLSizeMake(64, 1, 1))) return 0;
+        if (width <= top_k) return 1;
+
+        /* Leave dense rows in causal order. The sparse suffix keeps the same score stride. */
+        const uint32_t dense = pos0 < top_k ? top_k - pos0 : 0;
+        args.pos0 += dense;
+        args.n_tokens -= dense;
+        b[3].off += (NSUInteger)dense * width * sizeof(float);
+        b[4].off += (NSUInteger)dense * top_k * sizeof(int32_t);
+        /* Radix selection sorts by descending score, then ascending key id.
+         * For small K, repeated argmax costs less than the histogram passes. */
+        @autoreleasepool {
+            if (top_k >= 64u && top_k <= 2048u && width <= (1u << 23) &&
+                ds4_gpu_indexer_topk_select(b[4].buf, b[4].off, b[3].buf, b[3].off,
+                                            width, args.n_tokens, top_k, nil, 0, NULL)) return 1;
+        }
+        return m5_dispatch(M5_K_DSA_SELECT_ORDERED, &args, sizeof(args), b + 3, 2,
+                           MTLSizeMake(args.n_tokens, 1, 1), MTLSizeMake(256, 1, 1));
+    }
     /* No token of this chunk has more than top_k causal keys: attention
      * takes all of them and never reads sel. */
     if (n_keys <= top_k) return 1;
@@ -55319,6 +55361,16 @@ int ds4_gpu_m5_attn_nope_mqa_tensor(
         !qwen4_bind_tensor(&b[4], out, (uint64_t)n_tokens * n_heads * head_dim * sizeof(float), "m5 attn out")) {
         return 0;
     }
+    if (g_m5_ordered) {
+        id<MTLComputePipelineState> ordered = m5_pipeline(M5_K_ATTN_NOPE_MQA_ORDERED);
+        if (!ordered) return 0;
+        if (ordered.threadExecutionWidth != 32u) {
+            fprintf(stderr, "ds4: ordered Mistral 5 attention requires 32 lanes per simdgroup\n");
+            return 0;
+        }
+        return m5_dispatch(M5_K_ATTN_NOPE_MQA_ORDERED, &args, sizeof(args), b, 5,
+                           MTLSizeMake(n_heads, n_tokens, 1), MTLSizeMake(256, 1, 1));
+    }
     id<MTLComputePipelineState> pso = m5_pipeline(M5_K_ATTN_NOPE_MQA);
     if (!pso) return 0;
     if (head_dim > 8u * pso.threadExecutionWidth) {
@@ -55347,7 +55399,7 @@ int ds4_gpu_m5_moe_router_tensor(
         !qwen4_bind_tensor(&b[3], top_w, (uint64_t)n_tokens * top_k * sizeof(float), "m5 router top_w")) {
         return 0;
     }
-    if (n_experts > 1024u) {
+    if (g_m5_ordered || n_experts > 1024u) {
         return m5_dispatch(M5_K_MOE_ROUTER_SERIAL, &args, sizeof(args), b, 4,
                            MTLSizeMake((n_tokens + 63u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
     }

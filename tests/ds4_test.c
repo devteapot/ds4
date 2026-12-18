@@ -5354,8 +5354,10 @@ static int test_m5_u32_cmp(const void *a, const void *b) {
  * highest score first, the smaller index among equal scores. One indexer
  * head of four dims with small integers keeps every score an exact float, so
  * the reference ranks integers; few distinct values put many ties on the
- * top_k boundary. The kernel returns the chosen keys in ascending order. */
+ * top_k boundary. The fast kernel returns keys by index, the ordered kernel by rank. */
 static void test_metal_m5_dsa_select_exact(void) {
+    const char *mode = getenv("DS4_M5_METAL_ORDERED");
+    const bool ordered = mode && strcmp(mode, "1") == 0;
     static const struct {
         uint32_t pos0, n_tokens, top_k;
         int32_t spread;
@@ -5408,8 +5410,7 @@ static void test_metal_m5_dsa_select_exact(void) {
                 const uint32_t n = pos0 + t + 1u;
                 const int32_t *got = sel_host + (uint64_t)t * K;
                 if (n <= K) {
-                    /* Attention takes all keys; the row stays untouched. */
-                    for (uint32_t s = 0; s < K; s++) bad += got[s] != -7;
+                    for (uint32_t s = 0; s < K; s++) bad += got[s] != (ordered && s < n ? (int32_t)s : -7);
                     continue;
                 }
                 for (uint32_t j = 0; j < n; j++) {
@@ -5422,7 +5423,7 @@ static void test_metal_m5_dsa_select_exact(void) {
                 }
                 qsort(keys, n, sizeof(*keys), test_m5_dsa_key_cmp);
                 for (uint32_t s = 0; s < K; s++) want[s] = keys[s].idx;
-                qsort(want, K, sizeof(uint32_t), test_m5_u32_cmp);
+                if (!ordered) qsort(want, K, sizeof(uint32_t), test_m5_u32_cmp);
                 for (uint32_t s = 0; s < K; s++) bad += got[s] != (int32_t)want[s];
             }
             if (bad) {

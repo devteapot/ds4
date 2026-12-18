@@ -150,6 +150,16 @@ kernel void kernel_m5_wr_read_rms(
         partial += acc * acc;
     }
 
+#ifdef DS4_M5_METAL_ORDERED
+    threadgroup float smem[256];
+    smem[tid] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = tg_sz >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float ss = smem[0];
+#else
     /* One partial per simdgroup, then every thread adds the partials. */
     threadgroup float smem[128];
     const float sg_partial = simd_sum(partial);
@@ -157,7 +167,7 @@ kernel void kernel_m5_wr_read_rms(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ss = 0.0f;
     for (uint g = 0; g < (uint)n_sg; g++) ss += smem[g];
-
+#endif
     const float inv = rsqrt(ss / (float)E + args.eps);
     for (uint d = tid; d < E; d += tg_sz) {
         ot[d] = ot[d] * inv * norm_w[d];
@@ -423,6 +433,126 @@ kernel void kernel_m5_gdp_scan(
     for (uint c = 0; c < 4u && i0 + c < qk_d; c++) Sh[(i0 + c) * v_d + j] = s[c];
 }
 
+#ifdef DS4_M5_METAL_ORDERED
+/* A fixed column length lets Metal keep the recurrence state in registers. */
+template <uint D>
+inline void m5_gdp_scan(
+        constant ds4_metal_args_m5_gdp_scan & args,
+        device const float *q,         /* [T][qk_h * qk_d] */
+        device const float *k,         /* [T][qk_h * nh * qk_d] */
+        device const float *v,         /* [T][v_h * nh * v_d] */
+        device const float *dec_raw,   /* [T][v_h] */
+        device const float *beta_raw,  /* [T][v_h * nh] */
+        device const float *a_log,     /* [v_h] */
+        device const float *dt_bias,   /* [v_h] */
+        device float       *S_buf,     /* [v_h][qk_d][v_d] (updated in-place) */
+        device float       *o_out,     /* [T][v_h * v_d] */
+        device float       *S_snap_t0, /* [v_h][qk_d][v_d] (written after t==0 when save_t0!=0) */
+        threadgroup float *q_norm, threadgroup float *k_norm, threadgroup float *red,
+        uint h, uint j) {
+    const uint qk_d = D ? D : args.qk_head_dim;
+    const uint v_d = args.v_head_dim;
+    if (h >= args.v_heads || j >= v_d) return;
+
+    const uint group_rep = args.v_heads / args.qk_heads;
+    const uint qkh = h / group_rep;
+    const uint nh = args.num_householder;
+    const uint qk_dim = args.qk_heads * qk_d;
+    const uint v_dim = args.v_heads * v_d;
+    const float q_scale = rsqrt((float)qk_d);
+    const float a_exp = exp(a_log[h]);
+    const float dt_b = dt_bias[h];
+    const float lb = args.decay_lower_bound;
+
+    /* Load column j of S[h] into thread-local storage (qk_d <= 128). */
+    device float *Sh = S_buf + (uint64_t)h * qk_d * v_d;
+    float s_col[128];
+    for (uint i = 0; i < qk_d; i++) s_col[i] = Sh[i * v_d + j];
+
+    for (uint t = 0; t < args.n_tokens; t++) {
+        float ld = -a_exp * m5_softplus(dec_raw[(uint64_t)t * args.v_heads + h] + dt_b);
+        if (lb < 0.0f && ld < lb) ld = lb;
+        const float g_decay = exp(ld);
+
+        /* Decay applied ONLY before u = 0 */
+        for (uint i = 0; i < qk_d; i++) s_col[i] *= g_decay;
+
+        for (uint u = 0; u < nh; u++) {
+            device const float *ku = k + (uint64_t)t * nh * qk_dim + (uint64_t)(qkh * nh + u) * qk_d;
+            float kss = 0.0f;
+            for (uint i = j; i < qk_d; i += v_d) {
+                const float kv = ku[i];
+                k_norm[i] = kv;
+                kss += kv * kv;
+            }
+            red[j] = kss;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint s = v_d >> 1; s > 0; s >>= 1) {
+                if (j < s) red[j] += red[j + s];
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            const float kinv = rsqrt(red[0] + 1e-6f);
+            for (uint i = j; i < qk_d; i += v_d) k_norm[i] *= kinv;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            const float beta = m5_sigmoid(beta_raw[(uint64_t)t * nh * args.v_heads + h * nh + u]);
+            const float vu_j = v[(uint64_t)t * nh * v_dim + (uint64_t)(h * nh + u) * v_d + j];
+
+            float v_pred = 0.0f;
+            for (uint i = 0; i < qk_d; i++) v_pred += s_col[i] * k_norm[i];
+            const float diff = (vu_j - v_pred) * beta;
+            for (uint i = 0; i < qk_d; i++) s_col[i] += k_norm[i] * diff;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        /* L2-normalize q[t, qkh] and scale by 1/sqrt(qk_d), then readout */
+        device const float *qt = q + (uint64_t)t * qk_dim + (uint64_t)qkh * qk_d;
+        float qss = 0.0f;
+        for (uint i = j; i < qk_d; i += v_d) {
+            const float qv = qt[i];
+            q_norm[i] = qv;
+            qss += qv * qv;
+        }
+        red[j] = qss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = v_d >> 1; s > 0; s >>= 1) {
+            if (j < s) red[j] += red[j + s];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const float qinv = rsqrt(red[0] + 1e-6f) * q_scale;
+        for (uint i = j; i < qk_d; i += v_d) q_norm[i] *= qinv;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float acc = 0.0f;
+        for (uint i = 0; i < qk_d; i++) acc += s_col[i] * q_norm[i];
+        o_out[(uint64_t)t * v_dim + (uint64_t)h * v_d + j] = acc;
+        if (t == 0u && args.save_t0 != 0u) {
+            device float *Ssnap = S_snap_t0 + (uint64_t)h * qk_d * v_d;
+            for (uint i = 0; i < qk_d; i++) Ssnap[i * v_d + j] = s_col[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < qk_d; i++) Sh[i * v_d + j] = s_col[i];
+}
+
+kernel void kernel_m5_gdp_scan_ordered(
+        constant ds4_metal_args_m5_gdp_scan & args,
+        device const float *q, device const float *k, device const float *v,
+        device const float *dec_raw, device const float *beta_raw,
+        device const float *a_log, device const float *dt_bias,
+        device float *state, device float *out, device float *snap,
+        uint h [[threadgroup_position_in_grid]], uint j [[thread_index_in_threadgroup]]) {
+    threadgroup float q_norm[128], k_norm[128], red[64];
+    if (args.qk_head_dim == 128)
+        m5_gdp_scan<128>(args, q, k, v, dec_raw, beta_raw, a_log, dt_bias, state, out, snap,
+                         q_norm, k_norm, red, h, j);
+    else
+        m5_gdp_scan<0>(args, q, k, v, dec_raw, beta_raw, a_log, dt_bias, state, out, snap,
+                       q_norm, k_norm, red, h, j);
+}
+#endif
+
 /* --- 7. Gated DeltaProduct: Mamba2 Grouped Gated RMSNorm ---------------- */
 
 struct ds4_metal_args_m5_gdp_gnorm {
@@ -638,6 +768,93 @@ kernel void kernel_m5_dsa_select(
     }
 }
 
+#ifdef DS4_M5_METAL_ORDERED
+/* Keep each dot product serial, but distribute the keys across the GPU. */
+kernel void kernel_m5_dsa_score_ordered(
+        constant ds4_metal_args_m5_dsa_select & args,
+        device const float *qi,    /* [T][ih * id] */
+        device const float *wi,    /* [T][ih] */
+        device const float *idx_k, /* [cap][id] */
+        device float       *scores,/* [T][pos0 + T] scratch */
+        device int32_t     *sel,   /* [T][top_k] */
+        uint2 gid [[thread_position_in_grid]]) {
+    const uint j = gid.x, t = gid.y;
+    const uint stride = args.pos0 + args.n_tokens;
+    if (j >= stride) return;
+    const uint n_keys = args.pos0 + t + 1u;
+    if (n_keys <= args.top_k) {
+        if (j < n_keys) sel[(uint64_t)t * args.top_k + j] = (int32_t)j;
+        return;
+    }
+
+    device float *sct = scores + (uint64_t)t * stride;
+    if (j >= n_keys) {
+        /* Radix selection reads the full row, including future keys. */
+        sct[j] = -INFINITY;
+        return;
+    }
+    const uint ih = args.idx_heads;
+    const uint id = args.idx_head_dim;
+    const float w_scale = rsqrt((float)(ih * id));
+    device const float *qit = qi + (uint64_t)t * ih * id;
+    device const float *wit = wi + (uint64_t)t * ih;
+    device const float *kj = idx_k + (uint64_t)j * id;
+    float sc = 0.0f;
+    for (uint h = 0; h < ih; h++) {
+        device const float *qih = qit + (uint64_t)h * id;
+        float dot = 0.0f;
+        for (uint d = 0; d < id; d++) dot += qih[d] * kj[d];
+        if (dot > 0.0f) sc += (wit[h] * w_scale) * dot;
+    }
+    /* Radix keys must give both signs of zero the same rank. */
+    sct[j] = as_type<uint>(sc) == 0x80000000u ? 0.0f : sc;
+}
+
+/* Ordered fallback for shapes or devices outside the radix selector's limits. */
+kernel void kernel_m5_dsa_select_ordered(
+        constant ds4_metal_args_m5_dsa_select & args,
+        device float *scores,
+        device int32_t *sel,
+        uint t [[threadgroup_position_in_grid]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint tg_sz [[threads_per_threadgroup]]) {
+    const uint n_keys = args.pos0 + t + 1u;
+    const uint K = args.top_k;
+    device float *sct = scores + (uint64_t)t * (args.pos0 + args.n_tokens);
+    device int32_t *selt = sel + (uint64_t)t * K;
+    threadgroup uint best_v[256];
+    threadgroup uint  best_j[256];
+    for (uint k = 0; k < K; k++) {
+        uint lv = 0u;
+        uint  lj = 0xffffffffu;
+        for (uint j = tid; j < n_keys; j += tg_sz) {
+            const uint v = m5_dsa_key(sct[j]);
+            if (v > lv || (v == lv && j < lj)) { lv = v; lj = j; }
+        }
+        best_v[tid] = lv;
+        best_j[tid] = lj;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint s = tg_sz >> 1; s > 0; s >>= 1) {
+            if (tid < s) {
+                const uint rv = best_v[tid + s];
+                const uint  rj = best_j[tid + s];
+                if (rv > best_v[tid] || (rv == best_v[tid] && rj < best_j[tid])) {
+                    best_v[tid] = rv;
+                    best_j[tid] = rj;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        if (tid == 0) {
+            selt[k] = (int32_t)best_j[0];
+            /* This bit pattern ranks below every float, including -INFINITY. */
+            sct[best_j[0]] = as_type<float>(0xffffffffu);
+        }
+        threadgroup_barrier(mem_flags::mem_device);
+    }
+}
+#endif
+
 struct ds4_metal_args_m5_attn {
     uint32_t n_tokens;
     uint32_t pos0;
@@ -765,6 +982,91 @@ kernel void kernel_m5_attn_nope_mqa(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+
+#ifdef DS4_M5_METAL_ORDERED
+/* Each SIMD group scores one key. Consume scores in causal or DSA order. */
+kernel void kernel_m5_attn_nope_mqa_ordered(
+        constant ds4_metal_args_m5_attn & args,
+        device const float   *q,    /* [T][H * HD] */
+        device const float   *kv_k, /* [cap][KV_H * HD] */
+        device const float   *kv_v, /* [cap][KV_H * HD] */
+        device const int32_t *sel,  /* [T][dsa_top_k] (when dsa_top_k > 0) */
+        device float         *out,  /* [T][H * HD] */
+        uint2 tgpig [[threadgroup_position_in_grid]],
+        ushort tid [[thread_index_in_threadgroup]],
+        ushort lane [[thread_index_in_simdgroup]],
+        ushort sg [[simdgroup_index_in_threadgroup]]) {
+    const uint h = tgpig.x;
+    const uint t = tgpig.y;
+    if (h >= args.n_heads || t >= args.n_tokens) return;
+
+    const uint HD = args.head_dim;
+    const uint KV_H = args.n_kv_heads;
+    const uint KV_DIM = KV_H * HD;
+    const uint kvh = h / (args.n_heads / KV_H);
+    const float scale = rsqrt((float)HD);
+    const uint n_causal = args.pos0 + t + 1u;
+    const bool use_sel = (args.dsa_top_k > 0u) && (n_causal > args.dsa_top_k);
+    const uint n_keys = use_sel ? args.dsa_top_k : n_causal;
+
+    device const float *qh = q + (uint64_t)t * args.n_heads * HD + (uint64_t)h * HD;
+    device const int32_t *selt = use_sel ? (sel + (uint64_t)t * args.dsa_top_k) : nullptr;
+
+    constexpr uint groups = 8;
+    threadgroup float scores[groups];
+    float query[8];
+    #pragma unroll
+    for (uint i = 0; i < 8; i++) {
+        const uint d = lane + i * 32u;
+        query[i] = d < HD ? qh[d] * scale : 0.0f;
+    }
+    float acc = 0.0f;
+    float m_run = -3.402823466e+38f;
+    float l_run = 0.0f;
+    for (uint s = 0; s < n_keys; s += groups) {
+        const uint count = min(groups, n_keys - s);
+        if (sg < count) {
+            #pragma clang fp reassociate(off)
+            const uint j = use_sel ? (uint)selt[s + sg] : s + sg;
+            device const float *kj = kv_k + (uint64_t)j * KV_DIM + (uint64_t)kvh * HD;
+            float4 partial = 0.0f;
+            #pragma unroll
+            for (uint i = 0; i < 8; i++) {
+                const uint d = lane + i * 32u;
+                if (d < HD) partial[i & 3u] += query[i] * kj[d];
+            }
+            float score = (partial.x + partial.z) + (partial.y + partial.w);
+            #pragma unroll
+            for (ushort step = 16; step; step >>= 1) score += simd_shuffle_down(score, step);
+            if (lane == 0) scores[sg] = score;
+        }
+        float values[groups];
+        #pragma unroll
+        for (uint i = 0; i < groups; i++) {
+            if (i < count && tid < HD) {
+                const uint j = use_sel ? (uint)selt[s + i] : s + i;
+                values[i] = kv_v[(uint64_t)j * KV_DIM + (uint64_t)kvh * HD + tid];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0; i < groups; i++) {
+            if (i >= count) break;
+            const float score = scores[i];
+            const float m_new = max(m_run, score);
+            const float alpha = m_run > -1.0e30f ? exp(m_run - m_new) : 0.0f;
+            const float p = exp(score - m_new);
+            l_run = l_run * alpha + p;
+            m_run = m_new;
+            if (tid < HD) acc = acc * alpha + p * values[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    device float *oh = out + (uint64_t)t * args.n_heads * HD + (uint64_t)h * HD;
+    if (tid < HD) oh[tid] = acc * (l_run > 0.0f ? 1.0f / l_run : 0.0f);
+}
+#endif
 
 /* --- 9. Latent Shortcut MoE Router -------------------------------------- */
 

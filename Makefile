@@ -146,6 +146,16 @@ tests/test_v41_indexer_score: tests/test_v41_indexer_score.o $(CORE_OBJS)
 test-v41-indexer-score: tests/test_v41_indexer_score
 	./tests/test_v41_indexer_score
 
+tests/test_mistral5_dsa.o: tests/test_mistral5_dsa.c ds4_gpu.h
+	$(CC) $(CFLAGS) -I. -c -o $@ $<
+
+tests/test_mistral5_dsa: tests/test_mistral5_dsa.o ds4_metal.o ds4_image.o
+	$(CC) $(CFLAGS) -o $@ $^ $(METAL_LDLIBS)
+
+.PHONY: test-mistral5-dsa
+test-mistral5-dsa: tests/test_mistral5_dsa
+	DS4_M5_METAL_ORDERED=1 ./tests/test_mistral5_dsa
+
 tests/test_metal_tp_spec.o: tests/test_metal_tp_spec.c ds4.h ds4_tp.h
 	$(CC) $(CFLAGS) -I. -c -o $@ $<
 
@@ -1586,6 +1596,7 @@ clean:
 	rm -f tests/test_metal_ssd_experts
 	rm -f tests/test_metal_ssd_reuse
 	rm -f tests/test_metal_command_memory
+	rm -f tests/test_mistral5_dsa
 	rm -f tests/test_deepseek41_metal
 	rm -f tests/test_deepseek41_cuda
 	rm -f tests/test_cuda_q8_rows
