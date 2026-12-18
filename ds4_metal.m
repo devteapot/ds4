@@ -54996,7 +54996,7 @@ static NSUInteger m5_simd_threadgroup(int kernel, NSUInteger want) {
  * routed expert, where a threadgroup holds that many. Prefill fills the GPU
  * either way and is faster with the experts in one loop. */
 static bool m5_moe_down_split(uint32_t n_tokens, uint32_t top_k) {
-    if (n_tokens > M5_MOE_DOWN_SPLIT_MAX_TOKENS || top_k > 16u) return false;
+    if (g_m5_ordered || n_tokens > M5_MOE_DOWN_SPLIT_MAX_TOKENS || top_k > 16u) return false;
     id<MTLComputePipelineState> pso = m5_pipeline(M5_K_MOE_DOWN_MXFP4_SPLIT);
     return pso != nil && 32u * top_k <= pso.maxTotalThreadsPerThreadgroup;
 }
@@ -55101,7 +55101,8 @@ int ds4_gpu_m5_wr_read_rms_tensor(
         !qwen4_bind_tensor(&b[3], out, (uint64_t)n_tokens * n_embd * sizeof(float), "m5 wr_read out")) {
         return 0;
     }
-    const NSUInteger tg = m5_simd_threadgroup(M5_K_WR_READ_RMS, n_embd >= 2048u ? 1024u : 256u);
+    const NSUInteger tg = g_m5_ordered ? (n_embd >= 256u ? 256u : 128u) :
+        m5_simd_threadgroup(M5_K_WR_READ_RMS, n_embd >= 2048u ? 1024u : 256u);
     if (tg == 0) return 0;
     return m5_dispatch(M5_K_WR_READ_RMS, &args, sizeof(args), b, 4,
                        MTLSizeMake(n_tokens, 1, 1), MTLSizeMake(tg, 1, 1));
@@ -55398,7 +55399,7 @@ int ds4_gpu_m5_moe_router_tensor(
         !qwen4_bind_tensor(&b[3], top_w, (uint64_t)n_tokens * top_k * sizeof(float), "m5 router top_w")) {
         return 0;
     }
-    if (n_experts > 1024u) {
+    if (g_m5_ordered || n_experts > 1024u) {
         return m5_dispatch(M5_K_MOE_ROUTER_SERIAL, &args, sizeof(args), b, 4,
                            MTLSizeMake((n_tokens + 63u) / 64u, 1, 1), MTLSizeMake(64, 1, 1));
     }

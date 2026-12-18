@@ -150,6 +150,16 @@ kernel void kernel_m5_wr_read_rms(
         partial += acc * acc;
     }
 
+#ifdef DS4_M5_METAL_ORDERED
+    threadgroup float smem[256];
+    smem[tid] = partial;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = tg_sz >> 1; stride > 0; stride >>= 1) {
+        if (tid < stride) smem[tid] += smem[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const float ss = smem[0];
+#else
     /* One partial per simdgroup, then every thread adds the partials. */
     threadgroup float smem[128];
     const float sg_partial = simd_sum(partial);
@@ -157,7 +167,7 @@ kernel void kernel_m5_wr_read_rms(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float ss = 0.0f;
     for (uint g = 0; g < (uint)n_sg; g++) ss += smem[g];
-
+#endif
     const float inv = rsqrt(ss / (float)E + args.eps);
     for (uint d = tid; d < E; d += tg_sz) {
         ot[d] = ot[d] * inv * norm_w[d];
